@@ -943,3 +943,95 @@ cargo test --workspace：全部通过，0 failed
 - 无打包/分发步骤（无 electron-builder 等价物），`assets/` 随 exe 部署尚无机制。
 - `#[cfg(target_os = "win32")]`（`src/main.rs:130`、`src/window_drag.rs:15`）是无效 cfg 值，
   恒不编译 → winit 模态泵补丁从未生效。
+
+## Round 23 · 2026-12-06：release 构建不再显示后台黑窗口（GUI 子系统 + 控制台策略）
+
+### 背景
+
+release 构建的 exe 一直是 **CONSOLE 子系统**（PE 头 subsystem=3），双击启动会先弹一个黑色
+控制台窗口、关掉它程序也就退出了。原版 Twinkle Tray 是 Electron 应用，主进程是 GUI 进程，
+从来不会有这个窗口——这是「打包后不像原版」的第一眼缺陷。
+
+顺带发现：即使切成 GUI 子系统，也不能只加一行属性了事——进程没有控制台后，
+`println!` 的输出会被静默丢弃（真机实测见下），而项目里所有自检入口
+（`--app-smoke` / `--ui-smoke` / `--brightness-smoke` / `--udp-smoke`）都靠 stdout 对拍。
+此外 `settings.showConsole`（设置页「Show console window (requires restart)」）在原版里会
+以 `--console` 重启自身，本仓库此前**完全没有实现**（只解析了字段没人消费）。
+
+### 改动
+
+| 项 | 文件 | 说明 |
+|---|---|---|
+| GUI 子系统 | `src/main.rs` | `#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]` —— 仅 release 生效 |
+| 控制台策略模块 | `src/console.rs`（新增） | `attach_parent()`（只附加父控制台，绝不开窗）/ `ensure_console()`（附加失败才 `AllocConsole`）/ `has_console()` |
+| 启动接线 | `src/main.rs` | 主分支按「显式要求 → `ensure_console`，否则 `attach_parent`」分派；worker 分支不 attach（stdout 是 IPC 管道，日志可见性由主进程控制台决定） |
+| showConsole 开关 | `src/main.rs` / `src/app.rs` | `--show-console`（equiv electron.js:L49-L52）新增；`settings.showConsole`（equiv L1025，`!isDev` 门控）与 `--console` 同效 |
+| 镜像输出条件 | `src/app.rs` `init_logging` | 新增 `console_visible` 参数：`isDev || --console || showConsole` 时镜像到 stdout（equiv L37） |
+| 子进程防弹窗 | `crates/monitor-worker/{brightness_ops,wmi_fallback}.rs`、`crates/monitor-thread-manager/src/settings.rs` | `powershell.exe` / `wmic` / `cmd /c ver` 三个 spawn 点加 `CREATE_NO_WINDOW` |
+| windows feature | `Cargo.toml` | 根 crate 新增 `Win32_System_Console`（已由 `monitor-worker` 引入同一 crate，**依赖树无净增**） |
+
+### 为什么不用原版的「重启自身」写法
+
+原版 `reopenAppWithConsole()`（L42-L52）是 `spawn('conhost.exe', ['cmd.exe','/c',exe,'--console'])` +
+`app.exit()`。本仓库若照抄会陷入**无限重启**：`showConsole` 仍为 true，新进程启动又走同一分支。
+同进程 `AttachConsole`/`AllocConsole` 的可观察结果相同（控制台窗口出现、日志可见），
+且少一次进程重启——属于 AGENTS.md §3.1 允许的等价替换。
+
+### 真机实测结论（Rust 1.100 / Win11 / 2026-12-06）
+
+用 5 个一次性探针（`target/tmp/console-probe/`，不入库）确认了三条**必须遵守**的句柄语义：
+
+1. **GUI 子系统进程无控制台时，`println!` 既不 panic 也不阻塞**：stdout 句柄为 NULL、
+   `GetFileType`=0，`write` 直接返回 `Ok`，字节被丢弃。（若按「会 panic」设计降级路径就错了。）
+2. **`std::io::stdout()` 每次写入都重新 `GetStdHandle`**：`AttachConsole` 之后
+   **不需要** `SetStdHandle`，也不需要重建 `Stdout`，后续 `println!` 自然落到新控制台
+   （探针实测：`cursor before=0,29 → after=0,29`，回读缓冲区命中 `PROBE6-NO-REBIND-LINE`）。
+3. **`AttachConsole` 只覆盖原本无效的句柄**：worker 的 stdin/stdout 已重定向为管道时
+   （`GetFileType`=1），attach 前后句柄与类型都不变（`0x8f4/t1 → 0x8f4/t1`），
+   **IPC 行协议不受污染**。这条是 worker 分支敢调 `attach_parent()` 的前提。
+
+### 真机对拍（用 GUI 启动器 + `EnumWindows` 统计可见的 `ConsoleWindowClass`）
+
+```
+A. 默认启动（等价双击，无 --console、无 showConsole）
+   launcher visible consoles before=[]  peak=[]                     OK 全程无控制台窗口
+B. --console
+   t=0 visible=[2819908]                                           OK 出现且仅出现一个控制台窗口
+C. --show-console
+   t=2 visible=[2295574]                                           OK 同上
+D. settings.showConsole=true（设置页开关）
+   t=2 visible=[1508730]                                           OK 同上
+E. settings.showConsole=true + --dev（原版 !isDev 门控）
+   peak=[]                                                         OK 不开窗（等价原版）
+F. 从终端（控制台子系统父进程）启动，无 --console
+   父控制台缓冲区回读到完整 app-smoke 输出                        OK 终端里照旧可见
+G. --ui-smoke（真实 UI 路径）/ --brightness-smoke（worker 全链）
+   peak=[]                                                         OK 均无窗口
+
+# 子系统（解析 PE 头 subsystem 字段）
+release exe: WINDOWS (GUI)      debug exe: CONSOLE（cargo run / 自检输出照旧进终端）
+
+# 回归
+cargo build --workspace：零错误
+cargo test --workspace：30 个测试套件全部 ok，0 failed（新增 console 模块 1 个真机单测）
+release --app-smoke：worker ready=true / monitor count=2 / 面板 2 台（与改动前一致）
+```
+
+### 等价性说明
+
+- **debug 构建保持 CONSOLE 子系统**：`cargo run`、`cargo test` 与全部 `--xxx-smoke` 自检的输出
+  直接进终端。要交付的是 release，AGENTS.md §6 的对拍义务依赖这些自检入口，因此不能用
+  `windows_subsystem` 把 debug 也变成 GUI。
+- **没有删除任何降级路径**：`attach_parent` 失败时保持静默（不 panic、不弹窗），
+  与原版「非 dev 且无 --console 只写文件」的语义一致。
+- **不改用户 shell 的代码页**：只在**自己新建**的控制台里 `SetConsoleOutputCP(65001)`；
+  附加到父控制台时不动（否则会永久改掉用户 cmd 的 chcp，属于副作用）。
+- **`CREATE_NO_WINDOW` 是纯新增的进程创建标志**：对已经重定向 stdio 的 `.output()` 无行为差异
+  （探针实测：`.output()` 本来就隐式创建无窗口控制台），只是让「父进程无控制台」这条路径
+  不再闪窗。三个 spawn 点的调用参数、重试、降级逻辑一字未改。
+
+### 遗留
+
+- 设置页切换 `showConsole` 后仍需重启才生效——与原版文案「requires restart」一致，未做热切换。
+- `src/settings_host.rs` 的 `notepad.exe`（「打开设置文件」按钮）未加 `CREATE_NO_WINDOW`：
+  Win11 的 notepad 是 GUI 应用，不会弹控制台。

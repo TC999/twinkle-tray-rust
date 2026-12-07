@@ -3,6 +3,7 @@
 slint::include_modules!();
 
 pub mod app;
+pub mod console;
 pub mod hotkey_host;
 pub mod logger;
 pub mod monitor_host;

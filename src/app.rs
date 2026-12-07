@@ -68,8 +68,10 @@ impl AppPaths {
 pub struct LaunchOptions {
     /// --dev
     pub is_dev: bool,
-    /// --console（logger 镜像输出）
+    /// --console（logger 镜像输出；GUI 子系统下同时要求新开控制台窗口）
     pub has_console: bool,
+    /// --show-console（equiv electron.js:L49-L52：显式要求控制台窗口）
+    pub show_console: bool,
     /// app.name == "twinkle-tray-portable"
     pub is_portable: bool,
     /// app.name == "twinkle-tray-appx"
@@ -100,6 +102,7 @@ impl LaunchOptions {
         Self {
             is_dev: has("--dev"),
             has_console: has("--console"),
+            show_console: has("--show-console"),
             is_portable: args.iter().any(|a| a == "--portable"),
             is_appx: args.iter().any(|a| a == "--appx"),
             is_monitor_worker: args.iter().any(|a| a == "--monitor-worker"),
@@ -130,9 +133,18 @@ pub fn default_user_data_dir() -> PathBuf {
 }
 
 /// 日志级别与镜像输出（equiv L37 patchConsole + L1206-L1207 initMainLogger）。
-pub fn init_logging(paths: &AppPaths, opts: &LaunchOptions, logging_enabled: bool) {
+///
+/// `console_visible` 由调用方给出：`--console` / `--show-console` / settings.showConsole
+/// 任一成立时为 true（原版 L1025-L1027 会因此以 `--console` 重启自身，
+/// 因此 mirrorLog 等价于 `isDev || hasSwitch("console")`）。
+pub fn init_logging(
+    paths: &AppPaths,
+    opts: &LaunchOptions,
+    logging_enabled: bool,
+    console_visible: bool,
+) {
     // 非 dev 且无 --console 时只收集到文件（原注释语义）
-    crate::logger::set_mirror_log(opts.is_dev || opts.has_console);
+    crate::logger::set_mirror_log(opts.is_dev || opts.has_console || console_visible);
     crate::logger::init_main_logger(&paths.config_dir, opts.is_dev, logging_enabled);
     if crate::logger::is_logging_enabled() {
         if let Some(p) = crate::logger::session_log_path() {
@@ -231,9 +243,19 @@ mod tests {
         let opts = LaunchOptions::parse(&args);
         assert!(opts.is_dev);
         assert!(opts.has_console);
+        assert!(!opts.show_console);
         assert!(opts.app_smoke);
         assert!(!opts.is_monitor_worker);
         assert!(!opts.ui_smoke);
+
+        // --show-console：单独解析（equiv electron.js:L49-L52 的 show-console 开关）
+        let args: Vec<String> = ["app.exe", "--show-console"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let opts = LaunchOptions::parse(&args);
+        assert!(opts.show_console);
+        assert!(!opts.has_console);
     }
 
     #[test]

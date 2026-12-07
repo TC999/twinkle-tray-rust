@@ -192,8 +192,14 @@ pub fn set_brightness(
                 wmibridge::set_brightness(brightness as i32);
             } else {
                 // If native WMI is unavailable, fall back to old method（原注释）
+                use std::os::windows::process::CommandExt;
                 use std::process::Command;
+                // CREATE_NO_WINDOW（winbase.h 0x08000000）：父进程（GUI 子系统）没有控制台时，
+                // powershell 作为控制台子系统程序会自己弹一个黑窗口。原版是 Electron 主进程
+                // spawn，同样不弹窗——这里显式禁止（AGENTS.md §5：降级路径不得产生副作用）。
+                const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                 let _ = Command::new("powershell.exe")
+                    .creation_flags(CREATE_NO_WINDOW)
                     .args([
                         "-NoProfile",
                         &format!(

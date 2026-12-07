@@ -1,2 +1,2 @@
 # twinkle-tray-rust
-Rewrite Twinkle Tray by  Rust + Slint
+Twinkle Tray Rust using Rust + Slint

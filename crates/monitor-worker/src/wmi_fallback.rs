@@ -139,9 +139,14 @@ fn split_csv(row: &str) -> Vec<String> {
 
 /// 执行 WMIC 查询并按表头解析（equiv wmi.query(...) 的对象化结果）。
 fn run_wmic(class: &str, fields: &[&str]) -> Option<WmicTable> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
     let field_arg = fields.join(",");
+    // CREATE_NO_WINDOW（winbase.h 0x08000000）：wmic 是控制台子系统程序，
+    // 父进程无控制台时默认会弹黑窗口。
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let output = Command::new(get_wmic_path())
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "/namespace:\\\\root\\WMI",
             "path",

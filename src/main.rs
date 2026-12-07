@@ -6,7 +6,19 @@
 //! 启动序列（equiv electron.js:L1-L130 / L862-L868 / L1201-L1214 / L4514+）：
 //! 1. 解析开关；2. 解析路径并建配置目录；3. 读 settings + 版本迁移；
 //! 4. 初始化会话日志；5. 拉起 monitor worker；6. 托盘/热键；7. 进入 Slint 事件循环。
+//!
+//! 子系统与后台黑窗口：`windows_subsystem = "windows"` 让 release 版成为 GUI 进程，
+//! 双击/开机自启时不再挂一个黑色控制台窗口（原版是 Electron 的 GUI 进程，行为一致）。
+//! 输出仍然可用：进程启动时附加父进程控制台（从终端启动时可见），用户显式要求时
+//! （`--console` / `--show-console` / `settings.showConsole`）再新开窗口，
+//! 详见 src/console.rs。**注意**：该属性只对最终 exe 生效，因此必须写在二进制入口
+//! 所在文件（这里是 src/main.rs），不能写进 lib.rs。
 
+// 必须置于所有 item 之前：决定 exe 的 PE 子系统（2 = GUI，不分配控制台）。
+// 仅 release 生效：debug 构建保留控制台子系统，这样 `cargo run` / `cargo test` /
+// 各个 --xxx-smoke 自检的 println! 输出照旧直接进终端（否则自检输出会"凭空消失"，
+// 对拍脚本失效）。release 才是要交付的 GUI 程序——双击启动不出现后台黑窗口。
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 /// --udp-smoke：UDP 服务器真机对拍。
 /// 启动服务器 → 以 UDP 客户端发送 list/get/setvcp 消息 → 校验响应。
@@ -145,8 +157,20 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opts = LaunchOptions::parse(&args);
 
+    // 控制台策略（见 src/console.rs）。GUI 子系统进程默认没有控制台，
+    // 从终端启动时附加父进程的控制台让输出可见；双击启动时静默降级（不出现黑窗口）。
+    // 用户显式要求时才新开窗口（等价原版 reopenAppWithConsole）：
+    //   --console / --show-console（命令行）或 settings.showConsole（设置页开关）。
+    // 注意顺序：必须先解析 settings 才知道 showConsole，因此这里的判断放在
+    // 下面读 settings 之后（与 electron.js:L1025 的时机一致）。
+    let mut explicit_console = opts.has_console || opts.show_console;
+
     // 等价 electron.js:L351 fork(Monitors.js, [...])
     if opts.is_monitor_worker {
+        // worker **不**自己 attach 控制台：它的 stdout 是 IPC 行协议管道（父进程
+        // Stdio::piped 显式设置），stderr 继承主进程（等价 fork 的 silent 通道 +
+        // logger.attachChild），所以日志可见性完全由主进程的控制台状态决定。
+        // 这里若再 AttachConsole 一次，只会让 worker 多挂一个控制台句柄而无任何收益。
         worker_ipc::run_monitor_worker(&args);
         return;
     }
@@ -154,7 +178,8 @@ fn main() {
     // Slint 后端（winit + femtovg）与事件循环消息钩子：必须早于任何组件创建。
     init_slint_backend();
 
-    // 日志镜像：dev 或 --console 时同时输出到 stdout（equiv L37）
+    // 日志镜像：dev 或 --console 时同时输出到 stdout（equiv L37）。
+    // settings.showConsole 的镜像输出在读完 settings 后补上（见下方）。
     logger::set_mirror_log(opts.is_dev || opts.has_console);
 
     let exe_path = std::env::current_exe()
@@ -193,12 +218,32 @@ fn main() {
         )
     });
 
-    // initMainLogger（equiv L1206）
+    // 设置页的「Show console window」（settings.showConsole，equiv L1025）：
+    // 与命令行开关同效——原版是「重新拉起自身并带 --console」，这里同进程新开控制台。
+    if !opts.is_dev
+        && settings
+            .get("showConsole")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    {
+        explicit_console = true;
+    }
+    if explicit_console {
+        twinkle_tray_rust::console::ensure_console();
+    } else {
+        // 未显式要求：只附加父进程已有的控制台（从终端启动时看得到输出），
+        // 父进程没有控制台就保持静默——这就是 release 双击启动的默认路径。
+        twinkle_tray_rust::console::attach_parent();
+    }
+
+    // initMainLogger（equiv L1206）。镜像输出条件 = 原版 L37 的
+    // `isDev || hasSwitch("console")`，再加上 settings.showConsole（原版会因此
+    // 带 --console 重启，这里同进程开窗，语义相同）。
     let logging_enabled = settings
         .get("logging")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
-    app::init_logging(&paths, &opts, logging_enabled);
+    app::init_logging(&paths, &opts, logging_enabled, explicit_console);
 
     // 语言装载（equiv getLocalization L2242-L2291）
     init_localization(&settings);

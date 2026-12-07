@@ -377,7 +377,16 @@ fn upgrade_hotkeys(settings: &mut Value) {
 /// 公开供 settings_host 的 windowsStyle -> isWin11 映射（equiv L1345-L1355）复用。
 pub fn is_windows_11() -> bool {
     // os.release() 第三段 >= 22000
-    if let Ok(output) = std::process::Command::new("cmd").args(["/c", "ver"]).output() {
+    // CREATE_NO_WINDOW（winbase.h 0x08000000）：cmd.exe 是控制台子系统程序，
+    // 主进程（GUI 子系统）没有控制台时不显式禁止就会闪一个黑窗口。
+    // 本 crate 不依赖 windows crate（AGENTS.md §1 最小化），故用字面量。
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    if let Ok(output) = std::process::Command::new("cmd")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/c", "ver"])
+        .output()
+    {
         let text = String::from_utf8_lossy(&output.stdout);
         // "10.0.22631.4037" 形式
         for part in text.split(['.', ' ']) {
